@@ -64,6 +64,10 @@ namespace scw
 	template<class T>
 	concept use_generations_concept = std::same_as<T, use_generations> || std::same_as<T, no_generations>;
 #endif
+	struct observable {};
+	struct unobservable {};
+	struct link {};
+	struct no_link {};
 
 	struct scalar {};
 	struct sse {};
@@ -92,6 +96,12 @@ namespace scw
 #endif
 
 	template<class T>
+	concept observable_concept = std::same_as<T, observable> || std::same_as<T, unobservable>;
+
+	template<class T>
+	concept link_concept = std::same_as<T, link> || std::same_as<T, no_link>;
+
+	template<class T>
 	concept simd_concept = std::same_as<T, scalar> || std::same_as<T, sse> || std::same_as<T, avx2> || std::same_as<T, avx512>;
 
 
@@ -116,7 +126,6 @@ namespace scw
 		[[nodiscard]] bool commit(void*, size_t) noexcept;
 		[[nodiscard]] bool free(void*, size_t) noexcept;
 		[[nodiscard]] bool decommit(void*, size_t) noexcept;
-		void register_access_violation_commitment_vectored_exception_handler() noexcept;
 
 
 		[[nodiscard]] inline bool query_system_page_info()
@@ -253,8 +262,7 @@ namespace scw
 		{
 			if (this != &p_other)
 			{
-				soa_map temp(p_other);
-				std::swap(*this, temp);
+				copy_soa_map_(p_other);
 			}
 
 			return *this;
@@ -483,7 +491,7 @@ namespace scw
 		template<simd_concept t_simd = sse>
 		void erase_chunk(uint32_t p_index, uint64_t p_mask) noexcept
 		{
-			destroy_chunk_<t_simd>(p_index, p_mask);
+			destroy_chunk_<t_simd, link>(p_index, p_mask);
 		}
 
 
@@ -810,90 +818,105 @@ namespace scw
 			constexpr static bool c_return_table = std::same_as<t_return_table, return_table>;
 			std::conditional_t<c_return_table, remap_table<Allocator>, no_table> table;
 
-			if (m_size)
+			if (m_size != m_high_water_mark && m_size)
 			{
-				const uint32_t max_index = m_size - 1U;
-				const uint32_t max_word_index = max_index >> 6U;
-
-				uint32_t move_size = 0U;
-				for (uint32_t current_index = 0U; current_index != max_word_index; ++current_index)
+				if constexpr (c_return_table)
 				{
-					move_size += static_cast<uint32_t>(64ULL - _mm_popcnt_u64(m_skip_data[current_index]));
+					table.allocate_(p_allocator, m_skip_data, static_cast<size_t>(m_size), static_cast<size_t>(m_high_water_mark));
 				}
 
-				const uint64_t shift_amount = _andn_u64(static_cast<uint64_t>(max_index), 63ULL);
-				move_size += static_cast<uint32_t>(64ULL - _mm_popcnt_u64(m_skip_data[max_word_index] & UINT64_MAX >> shift_amount) - shift_amount);
+				size_t hole_start = 0ULL;
+				const size_t hole_end = static_cast<size_t>(m_size & ~63U);
+				const uint64_t* hole_skip_data = m_skip_data;
+				uint64_t current_hole_word = ~*hole_skip_data;
+				uint64_t hole_offset;
 
-				if (move_size)
+				size_t element_start = static_cast<size_t>(m_size & ~63U);
+				const uint64_t* element_skip_data = m_skip_data + (m_size >> 6U);
+				uint64_t current_element_word = *element_skip_data & UINT64_MAX << static_cast<uint64_t>(m_size & 63U);
+				uint64_t element_offset;
+
+				while (hole_start < hole_end) [[likely]]
 				{
-					if constexpr (c_return_table)
+					while (current_hole_word)
 					{
-						table.allocate_(p_allocator, m_skip_data, static_cast<size_t>(m_size), static_cast<size_t>(m_high_water_mark));
-					}
+						hole_offset = _tzcnt_u64(current_hole_word);
+						current_hole_word = _blsr_u64(current_hole_word);
 
-					uint64_t* hole_skip_data = m_skip_data;
-					uint64_t current_holes_word = ~*hole_skip_data;
-					size_t hole_start = 0ULL;
-					uint64_t hole_offset = 0ULL;
-
-					uint64_t* element_skip_data = m_skip_data + (m_size >> 6U);
-					uint64_t current_elements_word = *element_skip_data & UINT64_MAX << static_cast<uint64_t>(m_size & 63U);
-					size_t element_start = static_cast<size_t>(m_size & ~63U);
-					uint64_t element_offset = 0ULL;
-
-					while (true)
-					{
-						while (current_holes_word)
+						while (!current_element_word)
 						{
-							hole_offset = _tzcnt_u64(current_holes_word);
-							current_holes_word = _blsr_u64(current_holes_word);
-
-							while (!current_elements_word)
-							{
-								element_start += 64ULL;
-								++element_skip_data;
-								current_elements_word = *element_skip_data;
-							}
-
-							element_offset = _tzcnt_u64(current_elements_word);
-							current_elements_word = _blsr_u64(current_elements_word);
-
-							const uint32_t hole_slot = static_cast<uint32_t>(hole_start + hole_offset);
-							const uint32_t element_slot = static_cast<uint32_t>(element_start + element_offset);
-
-							[] <size_t... t_indices>(std::index_sequence<t_indices...>, void* const* m_data, size_t hole_slot, size_t element_slot) noexcept
-							{
-								(::new(static_cast<type_<t_indices>*>(m_data[t_indices]) + hole_slot) type_<t_indices>(static_cast<type_<t_indices>*>(m_data[t_indices])[element_slot]), ...);
-							}(c_indices, m_data, hole_slot, element_slot);
-
-							if constexpr (c_return_table)
-							{
-								table.insert_(element_slot, hole_slot);
-							}
-
-							if constexpr (c_generational)
-							{
-								m_generations[hole_slot] = m_generations[element_slot];
-							}
-
-							--move_size;
-							if (!move_size)
-							{
-								goto COMPRESS_END;
-							}
+							element_start += 64ULL;
+							++element_skip_data;
+							current_element_word = *element_skip_data;
 						}
 
-						do
+						element_offset = _tzcnt_u64(current_element_word);
+						current_element_word = _blsr_u64(current_element_word);
+
+						const uint32_t hole_slot = static_cast<uint32_t>(hole_start + hole_offset);
+						const uint32_t element_slot = static_cast<uint32_t>(element_start + element_offset);
+
+						[] <size_t... t_indices>(std::index_sequence<t_indices...>, void* const* m_data, size_t hole_slot, size_t element_slot) noexcept
 						{
-							hole_start += 64ULL;
-							++hole_skip_data;
-							current_holes_word = ~*hole_skip_data;
-						} while (!current_holes_word);
+							(::new(static_cast<type_<t_indices>*>(m_data[t_indices]) + hole_slot) type_<t_indices>(static_cast<type_<t_indices>*>(m_data[t_indices])[element_slot]), ...);
+						}(c_indices, m_data, hole_slot, element_slot);
+
+						if constexpr (c_return_table)
+						{
+							table.insert_(element_slot, hole_slot);
+						}
+
+						if constexpr (c_generational)
+						{
+							m_generations[hole_slot] = m_generations[element_slot];
+						}
+					}
+
+					do
+					{
+						hole_start += 64ULL;
+						++hole_skip_data;
+						current_hole_word = ~*hole_skip_data;
+					} while (hole_start < hole_end && !current_hole_word);
+				}
+
+				current_hole_word = _bzhi_u64(~m_skip_data[hole_end >> 6U], m_size & 63U);
+
+				while (current_hole_word)
+				{
+					hole_offset = _tzcnt_u64(current_hole_word);
+					current_hole_word = _blsr_u64(current_hole_word);
+
+					while (!current_element_word)
+					{
+						element_start += 64ULL;
+						++element_skip_data;
+						current_element_word = *element_skip_data;
+					}
+
+					element_offset = _tzcnt_u64(current_element_word);
+					current_element_word = _blsr_u64(current_element_word);
+
+					const uint32_t hole_slot = static_cast<uint32_t>(hole_end + hole_offset);
+					const uint32_t element_slot = static_cast<uint32_t>(element_start + element_offset);
+
+					[] <size_t... t_indices>(std::index_sequence<t_indices...>, void* const* m_data, size_t hole_slot, size_t element_slot) noexcept
+					{
+						(::new(static_cast<type_<t_indices>*>(m_data[t_indices]) + hole_slot) type_<t_indices>(static_cast<type_<t_indices>*>(m_data[t_indices])[element_slot]), ...);
+					}(c_indices, m_data, hole_slot, element_slot);
+
+					if constexpr (c_return_table)
+					{
+						table.insert_(element_slot, hole_slot);
+					}
+
+					if constexpr (c_generational)
+					{
+						m_generations[hole_slot] = m_generations[element_slot];
 					}
 				}
 			}
 
-		COMPRESS_END:
 			if (m_high_water_mark)
 			{
 				memset(m_skip_data, 0xFF, get_skip_bytes_for_element_count_(m_high_water_mark - 1U));
@@ -904,7 +927,6 @@ namespace scw
 
 			return table;
 		}
-
 
 		// sets all m_skip_data bits past high water mark
 		// we ignore generations here, that's fine
@@ -1068,7 +1090,7 @@ namespace scw
 		SCW_FORCE_INLINE void for_each_while(t_func&& p_func, Args&&... p_args) noexcept
 			requires (std::is_nothrow_invocable_r_v<bool, t_func, uint32_t, t_types&..., Args...>)
 		{
-			visit_all_caller_<t_iteration, for_each_transform>(std::forward<t_func>(p_func), 0U, UINT32_MAX, std::forward<Args>(p_args)...);
+			visit_all_caller_<t_iteration, for_each_transform, unobservable, sse>(std::forward<t_func>(p_func), 0U, UINT32_MAX, std::forward<Args>(p_args)...);
 		}
 
 
@@ -1076,7 +1098,7 @@ namespace scw
 		SCW_FORCE_INLINE void for_each_while(t_func&& p_func, Args&&... p_args) const noexcept
 			requires (std::is_nothrow_invocable_r_v<bool, t_func, uint32_t, const t_types&..., Args...>)
 		{
-			visit_all_caller_<t_iteration, for_each_transform>(std::forward<t_func>(p_func), 0U, UINT32_MAX, std::forward<Args>(p_args)...);
+			visit_all_caller_<t_iteration, for_each_transform, unobservable, sse>(std::forward<t_func>(p_func), 0U, UINT32_MAX, std::forward<Args>(p_args)...);
 		}
 
 
@@ -1084,7 +1106,7 @@ namespace scw
 		SCW_FORCE_INLINE void for_each_chunk_while(t_func&& p_func, uint32_t p_start_chunk, uint32_t p_end_chunk = UINT32_MAX, Args&&... p_args) noexcept
 			requires (std::is_nothrow_invocable_r_v<bool, t_func, uint32_t, t_types&..., Args...>)
 		{
-			visit_all_caller_<t_iteration, for_each_transform>(std::forward<t_func>(p_func), p_start_chunk, p_end_chunk, std::forward<Args>(p_args)...);
+			visit_all_caller_<t_iteration, for_each_transform, unobservable, sse>(std::forward<t_func>(p_func), p_start_chunk, p_end_chunk, std::forward<Args>(p_args)...);
 		}
 
 
@@ -1092,23 +1114,23 @@ namespace scw
 		SCW_FORCE_INLINE void for_each_chunk_while(t_func&& p_func, uint32_t p_start_chunk, uint32_t p_end_chunk = UINT32_MAX, Args&&... p_args) const noexcept
 			requires (std::is_nothrow_invocable_r_v<bool, t_func, uint32_t, const t_types&..., Args...>)
 		{
-			visit_all_caller_<t_iteration, for_each_transform>(std::forward<t_func>(p_func), p_start_chunk, p_end_chunk, std::forward<Args>(p_args)...);
+			visit_all_caller_<t_iteration, for_each_transform, unobservable, sse>(std::forward<t_func>(p_func), p_start_chunk, p_end_chunk, std::forward<Args>(p_args)...);
 		}
 
 
-		template<iteration_concept t_iteration = dense_iterate, class t_func, class... Args>
+		template<iteration_concept t_iteration = dense_iterate, observable_concept t_observable = unobservable, simd_concept t_simd = sse, class t_func, class... Args>
 		SCW_FORCE_INLINE void erase_if(t_func&& p_func, Args&&... p_args) noexcept
 			requires (std::is_nothrow_invocable_r_v<bool, t_func, uint32_t, t_types&..., Args...>)
 		{
-			visit_all_caller_<t_iteration, erase_if_transform>(std::forward<t_func>(p_func), 0U, UINT32_MAX, std::forward<Args>(p_args)...);
+			visit_all_caller_<t_iteration, erase_if_transform, t_observable, t_simd>(std::forward<t_func>(p_func), 0U, UINT32_MAX, std::forward<Args>(p_args)...);
 		}
 
 
-		template<iteration_concept t_iteration = dense_iterate, class t_func, class... Args>
+		template<iteration_concept t_iteration = dense_iterate, observable_concept t_observable = unobservable, simd_concept t_simd = sse, class t_func, class... Args>
 		SCW_FORCE_INLINE void erase_between_chunks_if(t_func&& p_func, uint32_t p_start_chunk, uint32_t p_end_chunk = UINT32_MAX, Args&&... p_args) noexcept
 			requires (std::is_nothrow_invocable_r_v<bool, t_func, uint32_t, t_types&..., Args...>)
 		{
-			visit_all_caller_<t_iteration, erase_if_transform>(std::forward<t_func>(p_func), p_start_chunk, p_end_chunk, std::forward<Args>(p_args)...);
+			visit_all_caller_<t_iteration, erase_if_transform, t_observable, t_simd>(std::forward<t_func>(p_func), p_start_chunk, p_end_chunk, std::forward<Args>(p_args)...);
 		}
 
 	private: // IMPLEMENTATION
@@ -1123,7 +1145,7 @@ namespace scw
 				types_array sizes;
 				std::array<size_t, c_types_count + 1ULL> alignments;
 				((sizes[t_indices] = get_bytes_for_element_count_(t_vm_reserve_elements, sizeof(type_<t_indices>))), ...);
-				((alignments[t_indices] = alignof(type_<t_indices>)), ...);
+				((alignments[t_indices] = std::max<size_t>(64ULL, alignof(type_<t_indices>))), ...);
 				alignments[c_types_count] = alignof(uint64_t);
 
 				size_t total_size = 0ULL;
@@ -1168,9 +1190,9 @@ namespace scw
 
 			[[maybe_unused]] static const bool _ = initialize_reserve_sizes_(c_aligned_data_bytes, c_aligned_skip_array_bytes, c_aligned_generation_bytes, c_aligned_free_table_bytes);
 
-			m_data[0ULL] = platform::reserve(sm_reserved_bytes);
+			m_data[0] = platform::reserve(sm_reserved_bytes);
 
-			if (!m_data[0ULL]) [[unlikely]]
+			if (!m_data[0]) [[unlikely]]
 			{
 				allocate_fail_();
 			}
@@ -1180,7 +1202,7 @@ namespace scw
 				((m_data[t_indices + 1ULL] = static_cast<char*>(m_data[t_indices]) + c_aligned_data_bytes_array[t_indices]), ...);
 			}(std::make_index_sequence<c_last_type_index>{}, m_data);
 
-			m_skip_data = reinterpret_cast<uint64_t*>(static_cast<char*>(m_data[0ULL]) + c_aligned_data_bytes);
+			m_skip_data = reinterpret_cast<uint64_t*>(static_cast<char*>(m_data[0]) + c_aligned_data_bytes);
 			if constexpr (c_generational)
 			{
 				m_generations = reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(m_skip_data) + c_aligned_skip_array_bytes);
@@ -1229,13 +1251,27 @@ namespace scw
 
 		void copy_soa_map_(const soa_map& p_other)
 		{
-			if (p_other.m_data[0LL])
+			if (p_other.m_data[0])
 			{
+				if (!m_data[0])
+				{
+					allocate_(p_other.m_high_water_mark);
+				}
+				else if (m_capacity < p_other.m_high_water_mark)
+				{
+					grow_(p_other.m_high_water_mark - m_capacity);
+				}
+				else if (m_high_water_mark > p_other.m_high_water_mark)
+				{
+					const size_t old_skip_bytes = get_skip_bytes_for_element_count_(m_high_water_mark);
+					const size_t new_skip_bytes = get_skip_bytes_for_element_count_(p_other.m_high_water_mark);
+
+					memset(reinterpret_cast<char*>(m_skip_data) + new_skip_bytes, 0xFF, old_skip_bytes - new_skip_bytes);
+				}
+
 				m_free_list = p_other.m_free_list;
 				m_high_water_mark = p_other.m_high_water_mark;
 				m_size = p_other.m_size;
-
-				allocate_(m_high_water_mark);
 
 				[] <size_t... t_indices>(std::index_sequence<t_indices...>, void* const* m_data, uint32_t m_high_water_mark, const soa_map & p_other) noexcept
 				{
@@ -1248,6 +1284,22 @@ namespace scw
 					memcpy(m_generations, p_other.m_generations, get_generation_bytes_for_element_count_(m_high_water_mark));
 				}
 				memcpy(m_free_table, p_other.m_free_table, get_free_table_bytes_for_element_count_(m_high_water_mark));
+			}
+			else
+			{
+				deallocate_();
+
+				memset(m_data, 0, c_types_count * sizeof(void*));
+				m_skip_data = nullptr;
+				if constexpr (c_generational)
+				{
+					m_generations = nullptr;
+				}
+				m_free_table = nullptr;
+				m_free_list = UINT32_MAX;
+				m_high_water_mark = 0U;
+				m_capacity = 0U;
+				m_size = 0U;
 			}
 		}
 
@@ -1262,8 +1314,8 @@ namespace scw
 			}
 			m_free_table = p_other.m_free_table;
 			m_free_list = p_other.m_free_list;
-			m_capacity = p_other.m_capacity;
 			m_high_water_mark = p_other.m_high_water_mark;
+			m_capacity = p_other.m_capacity;
 			m_size = p_other.m_size;
 
 			memset(p_other.m_data, 0, c_types_count * sizeof(void*));
@@ -1274,22 +1326,22 @@ namespace scw
 			}
 			p_other.m_free_table = nullptr;
 			p_other.m_free_list = UINT32_MAX;
-			p_other.m_capacity = 0U;
 			p_other.m_high_water_mark = 0U;
+			p_other.m_capacity = 0U;
 			p_other.m_size = 0U;
 		}
 
 		// this is okay, m_data is checked
 		void deallocate_() noexcept
 		{
-			if (m_data[0ULL])
+			if (m_data[0])
 			{
-				if (!platform::free(m_data[0ULL], sm_reserved_bytes)) [[unlikely]]
+				if (!platform::free(m_data[0], sm_reserved_bytes)) [[unlikely]]
 				{
 					std::abort();
 				}
 
-				m_data[0ULL] = nullptr;
+				m_data[0] = nullptr;
 			}
 		}
 
@@ -1545,7 +1597,7 @@ namespace scw
 
 			const uint32_t slot = m_high_water_mark;
 
-			if (slot + 1U >= m_capacity)
+			if (slot >= m_capacity)
 			{
 				grow_(m_capacity);
 			}
@@ -1561,7 +1613,7 @@ namespace scw
 		{
 			const uint32_t slot = m_high_water_mark;
 
-			if (slot + 1U >= m_capacity)
+			if (slot >= m_capacity)
 			{
 				grow_(m_capacity);
 			}
@@ -1599,8 +1651,8 @@ namespace scw
 				for (uint32_t count = 0U; count < free_slots && count < p_count; ++count)
 				{
 					const uint64_t offset = _tzcnt_u64(word);
-					p_func(*this, static_cast<uint32_t>(scaled_index + offset), std::forward<Args>(p_args)...);
 					word = _blsr_u64(word);
+					p_func(*this, static_cast<uint32_t>(scaled_index + offset), std::forward<Args>(p_args)...);
 				}
 
 				m_skip_data[m_free_list] = ~word;
@@ -1750,9 +1802,11 @@ namespace scw
 		}
 
 
-		template<simd_concept t_simd>
+		template<simd_concept t_simd, link_concept t_link>
 		SCW_FORCE_INLINE void destroy_chunk_(uint32_t p_index, uint64_t p_mask) noexcept
 		{
+			constexpr static bool c_link = std::same_as<t_link, link>;
+
 			if constexpr (!c_generational)
 			{
 				const uint64_t word = m_skip_data[p_index];
@@ -1761,12 +1815,15 @@ namespace scw
 
 				m_size -= static_cast<uint32_t>(_mm_popcnt_u64(p_mask));
 
-				if (word == UINT64_MAX) [[unlikely]]
+				if constexpr (c_link)
 				{
-					if (p_mask)
+					if (word == UINT64_MAX) [[unlikely]]
 					{
-						::new(m_free_table + p_index) uint32_t(m_free_list);
-						m_free_list = p_index;
+						if (p_mask)
+						{
+							::new(m_free_table + p_index) uint32_t(m_free_list);
+							m_free_list = p_index;
+						}
 					}
 				}
 			}
@@ -1809,7 +1866,7 @@ namespace scw
 							_mm_store_si128(data, GENERATIONS);
 						}
 					}
-					else if constexpr (std::same_as<t_simd, avx2>)
+					else if constexpr (std::same_as<t_simd, avx2>) // here, I would like to shift each bit to the sign position and do a masked store, but that seems slow on certain ZEN architectures
 					{
 						uint64_t low_index = _tzcnt_u64(p_mask) & ~7ULL;
 						const uint64_t high_index = 64ULL - _lzcnt_u64(p_mask);
@@ -1839,25 +1896,26 @@ namespace scw
 						{
 							void* const data = base + low_index;
 
-							__m512i GENERATIONS = _mm512_load_epi32(data);
+							const __m512i GENERATIONS = _mm512_add_epi32(_mm512_load_epi32(data), ONES);
 
-							GENERATIONS = _mm512_mask_add_epi32(GENERATIONS, static_cast<unsigned short>(p_mask >> low_index), GENERATIONS, ONES);
-
-							_mm512_store_epi32(data, GENERATIONS);
+							_mm512_mask_store_epi32(data, static_cast<unsigned short>(p_mask >> low_index), GENERATIONS);
 						}
 					}
 
-					if (word == UINT64_MAX) [[unlikely]]
+					if constexpr (c_link)
 					{
-						::new(m_free_table + p_index) uint32_t(m_free_list);
-						m_free_list = p_index;
+						if (word == UINT64_MAX) [[unlikely]]
+						{
+							::new(m_free_table + p_index) uint32_t(m_free_list);
+							m_free_list = p_index;
+						}
 					}
 				}
 			}
 		}
 
 
-		template<iteration_concept t_iteration, iteration_transform_concept t_iteration_transform, class t_func, class... Args>
+		template<iteration_concept t_iteration, iteration_transform_concept t_iteration_transform, observable_concept t_observable, simd_concept t_simd, class t_func, class... Args>
 		SCW_FORCE_INLINE void visit_all_caller_(t_func&& p_func, uint32_t p_start_chunk, uint32_t p_end_chunk, Args&&... p_args) noexcept
 		{
 			if constexpr (std::same_as<t_iteration, blind_iterate>)
@@ -1866,12 +1924,12 @@ namespace scw
 			}
 			else
 			{
-				visit_all_<t_iteration, t_iteration_transform>(*this, std::forward<t_func>(p_func), p_start_chunk, p_end_chunk, std::forward<Args>(p_args)...);
+				visit_all_<t_iteration, t_iteration_transform, t_observable, t_simd>(*this, std::forward<t_func>(p_func), p_start_chunk, p_end_chunk, std::forward<Args>(p_args)...);
 			}
 		}
 
 
-		template<iteration_concept t_iteration, iteration_transform_concept t_iteration_transform, class t_func, class... Args>
+		template<iteration_concept t_iteration, iteration_transform_concept t_iteration_transform, observable_concept t_observable, simd_concept t_simd, class t_func, class... Args>
 		SCW_FORCE_INLINE void visit_all_caller_(t_func&& p_func, uint32_t p_start_chunk, uint32_t p_end_chunk, Args&&... p_args) const noexcept
 		{
 			if constexpr (std::same_as<t_iteration, blind_iterate>)
@@ -1880,26 +1938,29 @@ namespace scw
 			}
 			else
 			{
-				visit_all_<t_iteration, t_iteration_transform>(*this, std::forward<t_func>(p_func), p_start_chunk, p_end_chunk, std::forward<Args>(p_args)...);
+				visit_all_<t_iteration, t_iteration_transform, t_observable, t_simd>(*this, std::forward<t_func>(p_func), p_start_chunk, p_end_chunk, std::forward<Args>(p_args)...);
 			}
 		}
 
 
-		template<iteration_concept t_iteration, iteration_transform_concept t_iteration_transform, class self, class t_func, class... Args>
+		template<iteration_concept t_iteration, iteration_transform_concept t_iteration_transform, observable_concept t_observable, simd_concept t_simd, class self, class t_func, class... Args>
 		SCW_FORCE_INLINE static void visit_all_(self& p_self, t_func&& p_func, uint32_t p_start_chunk, uint32_t p_end_chunk, Args&&... p_args) noexcept
 		{
+			constexpr static bool c_dense = std::same_as<t_iteration, dense_iterate>;
 			constexpr static bool c_for_each_transform = std::same_as<t_iteration_transform, for_each_transform>;
 			constexpr static bool c_erase_if_transform = std::same_as<t_iteration_transform, erase_if_transform>;
+			constexpr static bool c_observable = std::same_as<t_observable, observable>;
 
 			size_t start = static_cast<size_t>(p_start_chunk << 6U);
 			const size_t end = p_end_chunk == UINT32_MAX ? static_cast<size_t>(p_self.m_high_water_mark & ~63U) : static_cast<size_t>(p_end_chunk << 6U);
 			uint64_t* word_pointer = p_self.m_skip_data + p_start_chunk;
 			uint64_t word = *word_pointer;
-			uint64_t offset = 0ULL;
+			uint64_t offset;
+			uint64_t erase_word = 0ULL;
 
 			while (start < end) [[likely]]
 			{
-				if constexpr (std::same_as<t_iteration, dense_iterate>)
+				if constexpr (c_dense)
 				{
 					while (word == UINT64_MAX)
 					{
@@ -1918,26 +1979,41 @@ namespace scw
 							}
 							else if constexpr (c_erase_if_transform)
 							{
-								*word_pointer = _andn_u64(static_cast<uint64_t>(result) << offset, *word_pointer);
-
-								if constexpr (c_generational)
+								if constexpr (c_observable)
 								{
-									p_self.m_generations[index] += static_cast<uint32_t>(result);
+									*word_pointer = _andn_u64(static_cast<uint64_t>(result) << offset, *word_pointer);
+
+									if constexpr (c_generational)
+									{
+										p_self.m_generations[index] += static_cast<uint32_t>(result);
+									}
+								}
+								else
+								{
+									erase_word |= static_cast<uint64_t>(result) << offset;
 								}
 							}
 						}
 
 						if constexpr (c_erase_if_transform)
 						{
-							if (*word_pointer != UINT64_MAX)
+							if constexpr (c_observable)
 							{
-								const uint32_t chunk_index = static_cast<uint32_t>(start >> 6ULL);
+								if (*word_pointer != UINT64_MAX)
+								{
+									const uint32_t chunk_index = static_cast<uint32_t>(start >> 6ULL);
 
-								::new(p_self.m_free_table + chunk_index) uint32_t(p_self.m_free_list);
-								p_self.m_free_list = chunk_index;
+									::new(p_self.m_free_table + chunk_index) uint32_t(p_self.m_free_list);
+									p_self.m_free_list = chunk_index;
+								}
+
+								p_self.m_size -= static_cast<uint32_t>(64ULL - _mm_popcnt_u64(*word_pointer));
 							}
-
-							p_self.m_size -= static_cast<uint32_t>(64ULL - _mm_popcnt_u64(*word_pointer));
+							else
+							{
+								p_self.template destroy_chunk_<t_simd, link>(static_cast<uint32_t>(start >> 6ULL), erase_word);
+								erase_word = 0ULL;
+							}
 						}
 
 						start += 64ULL;
@@ -1951,7 +2027,7 @@ namespace scw
 					}
 				}
 
-				const uint64_t erase_word = *word_pointer;
+				const uint64_t this_word = *word_pointer;
 #ifdef __GNUC__
 				if (word)
 				{
@@ -1973,11 +2049,18 @@ namespace scw
 						}
 						else if constexpr (c_erase_if_transform)
 						{
-							*word_pointer = _andn_u64(static_cast<uint64_t>(result) << offset, *word_pointer);
-
-							if constexpr (c_generational)
+							if constexpr (c_observable)
 							{
-								p_self.m_generations[index] += static_cast<uint32_t>(result);
+								*word_pointer = _andn_u64(static_cast<uint64_t>(result) << offset, *word_pointer);
+
+								if constexpr (c_generational)
+								{
+									p_self.m_generations[index] += static_cast<uint32_t>(result);
+								}
+							}
+							else
+							{
+								erase_word |= static_cast<uint64_t>(result) << offset;
 							}
 						}
 
@@ -2009,29 +2092,52 @@ namespace scw
 					}
 					else if constexpr (c_erase_if_transform)
 					{
-						*word_pointer = _andn_u64(static_cast<uint64_t>(result) << offset, *word_pointer);
-
-						if constexpr (c_generational)
+						if constexpr (c_observable)
 						{
-							p_self.m_generations[index] += static_cast<uint32_t>(result);
+							*word_pointer = _andn_u64(static_cast<uint64_t>(result) << offset, *word_pointer);
+
+							if constexpr (c_generational)
+							{
+								p_self.m_generations[index] += static_cast<uint32_t>(result);
+							}
+						}
+						else
+						{
+							erase_word |= static_cast<uint64_t>(result) << offset;
 						}
 					}
 				}
 #endif
 				if constexpr (c_erase_if_transform)
 				{
-					if constexpr (std::same_as<t_iteration, sparse_iterate>)
+					if constexpr (c_observable)
 					{
-						if (erase_word == UINT64_MAX && *word_pointer != UINT64_MAX)
+						if constexpr (!c_dense)
 						{
-							const uint32_t chunk_index = static_cast<uint32_t>(start >> 6ULL);
+							if (this_word == UINT64_MAX && *word_pointer != UINT64_MAX)
+							{
+								const uint32_t chunk_index = static_cast<uint32_t>(start >> 6ULL);
 
-							::new(p_self.m_free_table + chunk_index) uint32_t(p_self.m_free_list);
-							p_self.m_free_list = chunk_index;
+								::new(p_self.m_free_table + chunk_index) uint32_t(p_self.m_free_list);
+								p_self.m_free_list = chunk_index;
+							}
 						}
-					}
 
-					p_self.m_size -= static_cast<uint32_t>(_mm_popcnt_u64(erase_word) - _mm_popcnt_u64(*word_pointer));
+						p_self.m_size -= static_cast<uint32_t>(_mm_popcnt_u64(this_word) - _mm_popcnt_u64(*word_pointer));
+					}
+					else
+					{
+						if constexpr (!c_dense)
+						{
+							p_self.template destroy_chunk_<t_simd, link>(static_cast<uint32_t>(start >> 6ULL), erase_word);
+						}
+						else
+						{
+							p_self.template destroy_chunk_<t_simd, no_link>(static_cast<uint32_t>(start >> 6ULL), erase_word);
+						}
+
+						erase_word = 0ULL;
+					}
 				}
 
 				do
@@ -2048,7 +2154,7 @@ namespace scw
 				return;
 			}
 
-			const uint64_t erase_word = *word_pointer;
+			const uint64_t this_word = *word_pointer;
 
 			offset = _tzcnt_u64(word);
 			const uint64_t end_offset = static_cast<uint64_t>(p_self.m_high_water_mark & 63U);
@@ -2068,11 +2174,18 @@ namespace scw
 				}
 				else if constexpr (c_erase_if_transform)
 				{
-					*word_pointer = _andn_u64(static_cast<uint64_t>(result) << offset, *word_pointer);
-
-					if constexpr (c_generational)
+					if constexpr (c_observable)
 					{
-						p_self.m_generations[index] += static_cast<uint32_t>(result);
+						*word_pointer = _andn_u64(static_cast<uint64_t>(result) << offset, *word_pointer);
+
+						if constexpr (c_generational)
+						{
+							p_self.m_generations[index] += static_cast<uint32_t>(result);
+						}
+					}
+					else
+					{
+						erase_word |= static_cast<uint64_t>(result) << offset;
 					}
 				}
 
@@ -2082,15 +2195,22 @@ namespace scw
 
 			if constexpr (c_erase_if_transform)
 			{
-				if (erase_word == UINT64_MAX && *word_pointer != UINT64_MAX)
+				if constexpr (c_observable)
 				{
-					const uint32_t chunk_index = static_cast<uint32_t>(start >> 6ULL);
+					if (this_word == UINT64_MAX && *word_pointer != UINT64_MAX)
+					{
+						const uint32_t chunk_index = static_cast<uint32_t>(start >> 6ULL);
 
-					::new(p_self.m_free_table + chunk_index) uint32_t(p_self.m_free_list);
-					p_self.m_free_list = chunk_index;
+						::new(p_self.m_free_table + chunk_index) uint32_t(p_self.m_free_list);
+						p_self.m_free_list = chunk_index;
+					}
+
+					p_self.m_size -= static_cast<uint32_t>(_mm_popcnt_u64(this_word) - _mm_popcnt_u64(*word_pointer));
 				}
-
-				p_self.m_size -= static_cast<uint32_t>(_mm_popcnt_u64(erase_word) - _mm_popcnt_u64(*word_pointer));
+				else
+				{
+					p_self.template destroy_chunk_<t_simd, link>(static_cast<uint32_t>(start >> 6ULL), erase_word);
+				}
 			}
 		}
 
@@ -2175,8 +2295,8 @@ namespace scw
 		SCW_NO_UNIQUE_ADDRESS std::conditional_t<c_generational, uint32_t*, no_generations> m_generations = {};
 		uint32_t* m_free_table = nullptr;
 		uint32_t m_free_list = UINT32_MAX;
-		uint32_t m_capacity = 0U;
 		uint32_t m_high_water_mark = 0U;
+		uint32_t m_capacity = 0U;
 		uint32_t m_size = 0U;
 	};
 
@@ -2581,9 +2701,6 @@ namespace scw
 		{
 			return !madvise(p_address, p_size, MADV_DONTNEED);
 		}
-
-
-		void register_access_violation_commitment_vectored_exception_handler() noexcept {}
 #endif
 	}
 }
